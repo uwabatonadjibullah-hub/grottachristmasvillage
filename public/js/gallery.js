@@ -5,7 +5,7 @@ import { Zip } from './zip.js'
 const app = document.getElementById('app')
 const [slug, wanted] = location.pathname.split('/').filter(Boolean)
 const PART = 1.2e9 // Each ZIP stays below this so phones and older browsers can save it.
-let g, pages, source, favs = new Set(), sections = [], start = 0, visible = 0
+let g, pages, source, favs = new Set(), sections = [], startSlug, visible = 0
 
 boot()
 async function boot() {
@@ -16,10 +16,36 @@ async function boot() {
     pages = data.pages
     source = new Mega(g.folder)
     api(`g/${slug}/favourites`).then(f => { favs = new Set(f.photos); document.querySelectorAll('.tile').forEach(t => markTile(t)) }).catch(() => {})
+    shapes()
     show()
+    freshen()
   } catch (e) {
     app.replaceChildren(h('div', { className: 'gate' }, h('h1', {}, e.status === 404 ? 'Gallery not found' : 'Could not open'), h('p', { className: 'soft' }, e.status === 404 ? 'Check the link, or ask NADTODO for a new one.' : e.message)))
   }
+}
+
+// Photos added to the folder since the owner last looked have no size yet, so 3:2 is used until they load.
+const shapes = () => pages.forEach(p => p.photos.forEach(x => { if (!x.w) { x.w = 3; x.h = 2; x.guess = true } }))
+async function measured(p) {
+  const i = new Image(); i.src = await preview(p); await i.decode()
+  if (p.guess) { p.w = i.naturalWidth; p.h = i.naturalHeight; p.guess = false; sections.forEach(s => { if (s.page.photos.includes(p)) s.width = 0 }); relayout() }
+  return i
+}
+// The page opens with the saved list at once, then the shared folder is checked and any change is shown.
+async function freshen() {
+  try {
+    let r, n = 0
+    do r = await api(`g/${slug}/live`); while (r.more && ++n < 60)
+    if (r.version !== g.version) {
+      const data = await api('g/' + slug)
+      if (data.locked) return
+      g = data.gallery; pages = data.pages; shapes(); show(true)
+    }
+    const todo = g.owner ? pages.flatMap(p => p.photos).filter(p => p.guess) : [], sizes = {}
+    if (!todo.length) return
+    await pool(todo, 6, async p => { try { await measured(p); sizes[p.id] = [p.w, p.h] } catch {} })
+    await api(`studio/galleries/${g.owner}/shapes`, 'PUT', { shapes: sizes })
+  } catch (e) { console.warn('Folder check:', e.message) }
 }
 
 function gate(title) {
@@ -31,12 +57,13 @@ function gate(title) {
 }
 
 // ---------- Page ----------
-const single = () => pages.length === 1
+const single = () => pages.length < 2
 const url = (page, photo) => `/${g.slug}${page && !single() ? '/' + page.slug : ''}${photo ? '?photo=' + photo.id : ''}`
-let grid, more, tabs, nav
+let grid, more, tabs, nav, coverImg
 
-function show() {
-  const coverImg = g.cover && h('img', { src: `/api/g/${slug}/cover?v=${g.cover}`, alt: '', onLoad: e => e.target.classList.add('ready') })
+function show(again) {
+  const y = scrollY, was = location.pathname.split('/')[2], opened = sections.length
+  if (!again) coverImg = g.cover && h('img', { src: `/api/g/${slug}/cover?v=${g.cover}`, alt: '', onLoad: e => e.target.classList.add('ready') })
   tabs = h('nav', { className: 'tabs', 'aria-label': 'Pages' }, single() ? [] : pages.map((p, i) => h('a', { href: url(p), onClick: e => { if (e.ctrlKey || e.metaKey || e.shiftKey) return; e.preventDefault(); history.pushState({}, '', url(p)); open(i) } }, p.title)))
   nav = h('div', { className: 'nav' },
     h('div', { className: 'nav-title' }, h('h2', {}, g.title), h('p', {}, 'NADTODO')),
@@ -52,8 +79,16 @@ function show() {
     g.draft ? h('div', { className: 'notice' }, 'Draft preview. Only you can see this.') : '',
     h('header', { className: 'cover' }, coverImg, h('div', { className: 'cover-text' }, h('h1', {}, g.title), h('button', { className: 'btn', onClick: () => toMenu(true) }, 'View gallery')), h('div', { className: 'brand' }, 'NADTODO')),
     nav, grid, more, h('footer', { className: 'foot' }, 'NADTODO'))
-  const at = Math.max(0, pages.findIndex(p => p.slug === wanted))
+  sections = []; visible = 0
+  if (!pages.length) return grid.append(h('p', { className: 'more soft' }, 'Photos will appear here soon.'))
+  const first = again && startSlug || wanted, at = Math.max(0, pages.findIndex(p => p.slug === first))
   open(at, false)
+  if (again) {
+    for (let i = 1; i < opened && at + i < pages.length; i++) addSection(at + i)
+    const now = pages.findIndex(p => p.slug === was)
+    if (now >= 0) setTab(now); else if (was) history.replaceState({}, '', url(pages[at]))
+    return scrollTo({ top: y, behavior: 'instant' })
+  }
   const pid = new URLSearchParams(location.search).get('photo')
   if (pid) { const i = pages.findIndex(p => p.photos.some(x => x.id === pid)); if (i >= 0) { if (i !== at) open(i, false); viewer(pages[i].photos, pages[i].photos.findIndex(x => x.id === pid)) } }
   else if (wanted) toMenu(false)
@@ -61,7 +96,7 @@ function show() {
 const toMenu = smooth => { const y = grid.offsetTop - nav.offsetHeight; scrollTo({ top: y, behavior: smooth && !matchMedia('(prefers-reduced-motion:reduce)').matches ? 'smooth' : 'instant' }) }
 
 function open(i, jump = true) {
-  start = i; sections = []; grid.replaceChildren()
+  startSlug = pages[i].slug; sections = []; grid.replaceChildren()
   addSection(i); setTab(i)
   if (jump) toMenu(false)
 }
@@ -95,7 +130,8 @@ function layout(s) {
   s.box.style.height = Math.max(0, ...tops) + 'px'
 }
 let raf
-new ResizeObserver(() => { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => sections.forEach(s => s.box.clientWidth !== s.width && layout(s))) }).observe(document.body)
+function relayout() { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => sections.forEach(s => s.box.clientWidth !== s.width && layout(s))) }
+new ResizeObserver(relayout).observe(document.body)
 
 let last = 0
 addEventListener('scroll', () => {
@@ -105,7 +141,7 @@ addEventListener('scroll', () => {
   const s = sections.findLast(s => s.el.getBoundingClientRect().top < innerHeight / 3) || sections[0]
   if (s && s.i !== visible) { setTab(s.i); history.replaceState({}, '', url(s.page)) }
 }, { passive: true })
-addEventListener('popstate', () => { if (!g) return; document.querySelector('.viewer')?.close(); const i = Math.max(0, pages.findIndex(p => p.slug === location.pathname.split('/')[2])); if (i !== visible) open(i) })
+addEventListener('popstate', () => { if (!pages?.length) return; document.querySelector('.viewer')?.close(); const i = Math.max(0, pages.findIndex(p => p.slug === location.pathname.split('/')[2])); if (i !== visible) open(i) })
 
 // ---------- Photos ----------
 const urls = new Map()
@@ -116,7 +152,7 @@ function preview(p) {
 const seen = new IntersectionObserver(list => list.forEach(async ({ isIntersecting, target }) => {
   if (!isIntersecting) return
   seen.unobserve(target)
-  try { target.querySelector('.open').append(h('img', { src: await preview(target.photo), alt: target.photo.n })) }
+  try { const src = await preview(target.photo); if (target.photo.guess) await measured(target.photo); target.querySelector('.open').append(h('img', { src, alt: target.photo.n })) }
   catch { setTimeout(() => target.isConnected && (target.tries = (target.tries || 0) + 1) < 4 && seen.observe(target), 5000) }
 }), { rootMargin: '900px 0px' })
 
@@ -170,7 +206,7 @@ function viewer(list, at, playing = false) {
   let timer, ctl, moved, x0
   const stage = h('div', { className: 'stage' }), name = h('p', { className: 'name' })
   const heart = iconBtn('heart', 'Favourite', () => favourite(list[at]).catch(() => {})), play = iconBtn('play', 'Slideshow', () => setPlay(!playing))
-  const pageOf = p => pages.find(x => x.photos.includes(p))
+  const pageOf = p => pages.find(x => x.photos.some(y => y.id === p.id))
   const d = h('dialog', { className: 'viewer', 'aria-label': 'Photo' },
     h('button', { type: 'button', className: 'arrow prev', 'aria-label': 'Previous photo', onClick: () => !moved && go(-1) }, icon('left')), h('button', { type: 'button', className: 'arrow next', 'aria-label': 'Next photo', onClick: () => !moved && go(1) }, icon('right')),
     stage, name, h('div', { className: 'bar' }, iconBtn('back', 'Back to gallery', () => d.close()), heart, g.downloads && iconBtn('download', 'Download photo', () => downloadOne(list[at])), iconBtn('share', 'Share photo', () => share(pageOf(list[at]), list[at])), play))
@@ -218,6 +254,7 @@ function split(items) {
 }
 function downloadMenu() {
   const inPage = p => p.photos.map(photo => ({ photo, path: photo.n })), page = pages[visible] || pages[0]
+  if (!page) return toast('There are no photos yet.')
   const all = pages.flatMap(p => p.photos.map(photo => ({ photo, path: single() ? photo.n : `${p.title}/${photo.n}` }))), chosen = favPhotos().map(photo => ({ photo, path: photo.n }))
   const groups = [!single() && [page.title, inPage(page)], [single() ? 'All photos' : 'Whole collection', all], chosen.length && ['My favourites', chosen]].filter(x => x && x[1].length)
   const status = h('div', { className: 'stack', 'aria-live': 'polite' })

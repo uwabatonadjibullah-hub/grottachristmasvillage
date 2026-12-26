@@ -11,37 +11,38 @@ export function parseLink(link) {
 }
 
 const errors = { [-2]: 'That MEGA link is not valid.', [-9]: 'MEGA cannot find that folder. Check that it is still shared.', [-11]: 'MEGA says this folder is not shared.', [-16]: 'MEGA has blocked this folder.', [-17]: 'MEGA\'s download limit has been reached. Please try again later.', [-18]: 'MEGA is busy. Please try again soon.' }
-const fail = code => Object.assign(new Error(errors[code] || `MEGA could not answer (${code}).`), { code })
+export const fail = code => Object.assign(new Error(errors[code] || `MEGA could not answer (${code}).`), { code })
 
-let seq = Math.floor(Math.random() * 1e9)
-export async function call(folder, commands) {
+let seq
+export async function call(folder, commands, { tries: max = 6, timeout = 20000 } = {}) {
+  seq ??= Math.floor(Math.random() * 1e9)
   for (let tries = 0; ; tries++) {
     let out
     try {
-      const res = await fetch(`${API}?id=${seq++}&n=${folder}`, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify(commands), signal: AbortSignal.timeout(20000) })
+      const res = await fetch(`${API}?id=${seq++}&n=${folder}`, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify(commands), signal: AbortSignal.timeout(timeout) })
       out = res.ok ? await res.json() : -3
     } catch { out = -3 }
     if (Array.isArray(out) && out[0] !== -3) return out
     const code = Array.isArray(out) ? out[0] : out
-    if (code !== -3 || tries >= 5) throw fail(code === -3 ? -18 : code)
+    if (code !== -3 || tries >= max - 1) throw fail(code === -3 ? -18 : code)
     await wait(400 * 2 ** tries)
   }
 }
 
 // WebCrypto only offers padded CBC, so a valid padding block is added before decrypting.
-async function cbc(key, data) {
+export async function cbc(key, data) {
   const k = await crypto.subtle.importKey('raw', key, 'AES-CBC', false, ['encrypt', 'decrypt'])
   const pad = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-CBC', iv: data.slice(-16) }, k, new Uint8Array(0)))
   const all = new Uint8Array(data.length + 16)
   all.set(data); all.set(pad, data.length)
   return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, k, all))
 }
-async function ecb(key, data) {
+export async function ecb(key, data) {
   const out = await cbc(key, data)
   for (let i = 16; i < out.length; i++) out[i] ^= data[i - 16]
   return out
 }
-const fold = k => k.length === 32 ? k.slice(0, 16).map((b, i) => b ^ k[i + 16]) : k
+export const fold = k => k.length === 32 ? k.slice(0, 16).map((b, i) => b ^ k[i + 16]) : k
 
 async function readNode(n, master, root) {
   const parts = String(n.k || '').split('/').map(p => p.split(':'))
@@ -53,8 +54,14 @@ async function readNode(n, master, root) {
   return { key, name: JSON.parse(raw.slice(4).replace(/\0+$/, '')).n || 'Untitled' }
 }
 
-const IMAGE = /\.(jpe?g|png|webp|gif|heic|heif|tiff?|avif)$/i
-const order = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+export const IMAGE = /\.(jpe?g|png|webp|gif|heic|heif|tiff?|avif)$/i
+export const order = new Intl.Collator('en', { numeric: true, sensitivity: 'base' })
+export const slugify = s => s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 50).replace(/-+$/, '') || 'page'
+// The width and height are 0 until the photo has been measured.
+export function photoOf(n, { key, name }) {
+  const fa = t => { const m = (n.fa || '').split('/').find(x => new RegExp(`^\\d+:${t}\\*`).test(x)); return m ? m.replace(`:${t}*`, '*') : null }
+  return { id: n.h, n: name.slice(0, 200), k: toB64(key), t: fa(0), p: fa(1), s: n.s, w: 0, h: 0 }
+}
 
 // Returns { folder, name, pages: [{ folder, name, photos }], skipped }
 export async function readFolder(link) {
@@ -74,9 +81,8 @@ export async function readFolder(link) {
     const top = pageOf(n)
     if (!top) continue
     if (!IMAGE.test(n.name)) { seen.skipped++; continue }
-    const fa = t => { const m = (n.fa || '').split('/').find(x => new RegExp(`^\\d+:${t}\\*`).test(x)); return m ? m.replace(`:${t}*`, '*') : null }
     if (!pages.has(top.h)) pages.set(top.h, { folder: top.h, name: top.name, root: top === root, photos: [] })
-    pages.get(top.h).photos.push({ id: n.h, n: n.name, k: toB64(n.key), t: fa(0), p: fa(1), s: n.s, w: 0, h: 0 })
+    pages.get(top.h).photos.push(photoOf(n, n))
   }
   const list = [...pages.values()].sort((a, b) => b.root - a.root || order.compare(a.name, b.name))
   list.forEach(p => p.photos.sort((a, b) => order.compare(a.n, b.n)))

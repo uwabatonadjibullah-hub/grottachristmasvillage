@@ -1,5 +1,5 @@
 import { h, icon, iconBtn, api, dialog, toast, copy, size, photos as count, pool } from './dom.js'
-import { Mega, readFolder } from './mega.js'
+import { Mega, readFolder, slugify } from './mega.js'
 
 const app = document.getElementById('app')
 let dirty = false
@@ -7,7 +7,6 @@ addEventListener('beforeunload', e => { if (dirty) e.preventDefault() })
 addEventListener('popstate', route)
 const go = path => { if (dirty && !confirm('Leave without saving your changes?')) return; dirty = false; history.pushState({}, '', path); route() }
 const to = path => ({ href: path, onClick: e => { if (e.ctrlKey || e.metaKey) return; e.preventDefault(); go(path) } })
-const slugify = s => s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60).replace(/-+$/, '') || 'page'
 
 route()
 async function route() {
@@ -39,7 +38,7 @@ async function home() {
 // ---------- Reading a folder ----------
 // Photo shapes are measured once here, so client pages never jump while loading.
 async function measure(folder, pages, known, progress) {
-  const all = pages.flatMap(p => p.photos), src = new Mega(folder), todo = all.filter(p => { const k = known.get(p.id); if (k) { p.w = k.w; p.h = k.h } return !k })
+  const all = pages.flatMap(p => p.photos), src = new Mega(folder), todo = all.filter(p => { const k = known.get(p.id); if (k) { p.w = k.w; p.h = k.h } return !p.w })
   let done = 0; const failed = []
   await pool(todo, 18, async p => {
     try { const b = await createImageBitmap(await src.image(p)); p.w = b.width; p.h = b.height; b.close() } catch { p.w = 3; p.h = 2; failed.push(p.n) }
@@ -88,8 +87,15 @@ function create() {
 }
 
 // ---------- One gallery ----------
+// Checks the shared folder now. Big changes arrive in several steps.
+async function readLive(slug) { let r, n = 0; do r = await api(`g/${slug}/live`); while (r.more && ++n < 60); return r }
+
 async function editor(id) {
-  const data = await api('studio/galleries/' + id), g = data.gallery, src = new Mega(g.folder)
+  let data = await api('studio/galleries/' + id)
+  const checked = await readLive(data.gallery.slug)
+  if (checked.version !== data.gallery.synced_at) data = await api('studio/galleries/' + id)
+  const g = data.gallery, src = new Mega(g.folder), fresh = data.pages.flatMap(p => p.photos).filter(p => !p.w)
+  if (fresh.length) measure(g.folder, [{ photos: fresh }], new Map(), () => {}).then(() => api(`studio/galleries/${id}/shapes`, 'PUT', { shapes: Object.fromEntries(fresh.map(p => [p.id, [p.w, p.h]])) })).catch(() => {})
   let pages = data.pages
   const favs = await api(`studio/galleries/${id}/favourites`)
   const change = () => { dirty = true; saveNote.textContent = 'Not saved yet' }
@@ -172,24 +178,8 @@ async function editor(id) {
     d.classList.add('picker'); d.addEventListener('close', () => io.disconnect()); fill(pages[0])
   }
 
-  const syncNote = h('p', { className: 'soft', 'aria-live': 'polite' }, 'Last read ' + new Date(g.synced_at).toLocaleString()), syncBtn = h('button', { className: 'btn', onClick: resync }, 'Sync folder')
-  async function resync() {
-    if (dirty) return toast('Save your changes first.')
-    syncBtn.disabled = true
-    try {
-      syncNote.className = 'soft'; syncNote.textContent = 'Reading the folder…'
-      const f = await readFolder(g.link)
-      if (!f.pages.length) throw new Error('The folder has no photos now, so nothing was changed.')
-      const known = new Map(pages.flatMap(p => p.photos).map(p => [p.id, p])), old = new Map(pages.map(p => [p.folder, p])), fresh = new Map(f.pages.map(p => [p.folder, p]))
-      await measure(f.folder, f.pages, known, (n, all) => syncNote.textContent = `Preparing ${n} of ${count(all)}. Keep this open.`)
-      const kept = pages.filter(p => fresh.has(p.folder)).map(p => ({ ...p, photos: fresh.get(p.folder).photos })), added = f.pages.filter(p => !old.has(p.folder)).map(p => { const t = p.root ? 'Highlights' : p.name; return { folder: p.folder, title: t, slug: slugify(t), hidden: 0, photos: p.photos } })
-      const next = uniqueSlugs([...kept, ...added]), ids = new Set(next.flatMap(p => p.photos.map(x => x.id)))
-      const plus = [...ids].filter(x => !known.has(x)).length, minus = [...known.keys()].filter(x => !ids.has(x)).length
-      if (next.every(p => p.hidden)) next[0].hidden = 0
-      await api(`studio/galleries/${id}/sync`, 'PUT', { pages: next })
-      await editor(id); toast(plus || minus ? `Synced. ${plus} added, ${minus} removed.` : 'Already up to date.')
-    } catch (e) { syncNote.textContent = e.message; syncNote.className = 'error' } finally { syncBtn.disabled = false }
-  }
+  const syncNote = checked.error ? h('p', { className: 'error', role: 'status' }, 'The folder could not be checked. ' + checked.error) : h('p', { className: 'soft', role: 'status' }, 'Last change found ' + new Date(g.synced_at).toLocaleString())
+  const syncBtn = h('button', { className: 'btn', onClick: () => dirty ? toast('Save your changes first.') : editor(id).then(() => toast('Folder checked')) }, 'Check folder now')
 
   const saveNote = h('p', { className: 'soft', role: 'status' }), saveBtn = h('button', { className: 'btn solid', onClick: async () => {
     saveBtn.disabled = true; saveNote.className = 'soft'
@@ -212,7 +202,7 @@ async function editor(id) {
       h('div', {},
         h('section', { className: 'panel' }, h('h2', {}, 'Gallery'), field('Name', title), field('Web address', slug, 'Changing this breaks links you already sent.'), pubL),
         h('section', { className: 'panel' }, h('h2', {}, 'Who can open it'), openL, lockedL, pinField, downL),
-        h('section', { className: 'panel' }, h('h2', {}, 'Folder'), h('p', { className: 'soft' }, 'Keep this folder shared in MEGA, or the photos will stop showing.'), syncNote, h('div', { className: 'row' }, syncBtn, h('a', { className: 'link', href: g.link, target: '_blank', rel: 'noreferrer' }, 'Open in MEGA')))),
+        h('section', { className: 'panel' }, h('h2', {}, 'Folder'), h('p', { className: 'soft' }, 'Photos and subfolders you add or delete in MEGA show up when the gallery is opened or refreshed. New subfolders become pages that clients can see right away. Keep the folder shared.'), syncNote, h('div', { className: 'row' }, syncBtn, h('a', { className: 'link', href: g.link, target: '_blank', rel: 'noreferrer' }, 'Open in MEGA')))),
       h('div', {},
         h('section', { className: 'panel' }, h('h2', {}, 'Cover'), coverBox, h('div', {}, coverBtn)),
         h('section', { className: 'panel' }, h('h2', {}, 'Pages'), pages.length > 1 && h('p', { className: 'soft' }, 'Drag a page to move it. Clients see the pages in this order, starting with the first.'), pageList),

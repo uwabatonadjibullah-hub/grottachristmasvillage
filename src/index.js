@@ -1,4 +1,5 @@
 import { Bad, gallerySlug, pages as checkPages, pin as checkPin, slugOk, text } from './validate.js'
+import { refresh } from './live.js'
 import { cookie, cookies, mac, same, sign, verify } from './auth.js'
 
 const CSP = "default-src 'self'; connect-src 'self' https://*.mega.co.nz; img-src 'self' blob: data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
@@ -140,9 +141,16 @@ async function studioApi(req, env, url, [root, gid, sub]) {
     await env.COVERS.delete(gid)
     return json({ ok: true })
   }
-  if (sub === 'sync' && m === 'PUT') {
-    const list = checkPages((await body(req)).pages)
-    await db.batch([...savePages(env, gid, list), db.prepare('UPDATE galleries SET photo_count=?,synced_at=? WHERE id=?').bind(list.reduce((a, p) => a + p.photos.length, 0), Date.now(), gid)])
+  if (sub === 'shapes' && m === 'PUT') { // Photo sizes measured in the owner's browser, for photos added since the last visit.
+    const { shapes } = await body(req), { results } = await db.prepare('SELECT folder,photos FROM pages WHERE gallery_id=?').bind(gid).all()
+    const ok = v => Array.isArray(v) && v.length === 2 && v.every(n => Number.isInteger(n) && n > 0 && n <= 1e5), updates = []
+    for (const r of results) {
+      let hit = false
+      const photos = JSON.parse(r.photos)
+      for (const p of photos) if (!p.w && ok(shapes?.[p.id])) { [p.w, p.h] = shapes[p.id]; hit = true }
+      if (hit) updates.push(db.prepare('UPDATE pages SET photos=? WHERE gallery_id=? AND folder=? AND photos=?').bind(JSON.stringify(photos), gid, r.folder, r.photos))
+    }
+    if (updates.length) await db.batch(updates)
     return json({ ok: true })
   }
   if (sub === 'cover' && m === 'PUT') {
@@ -190,9 +198,13 @@ async function publicApi(req, env, url, [slug, sub]) {
     throw new Bad('Please enter the PIN.', 401, 'locked')
   }
   if (!sub && m === 'GET') {
-    const { results } = await db.prepare('SELECT slug,title,photos FROM pages WHERE gallery_id=? AND hidden=0 ORDER BY position').bind(g.id).all()
-    const info = { slug: g.slug, title: g.title, source: g.source, folder: g.folder, downloads: !!g.downloads, cover: g.cover, draft: !g.published }
+    const { results } = await db.prepare("SELECT slug,title,photos FROM pages WHERE gallery_id=? AND hidden=0 AND photos<>'[]' ORDER BY position").bind(g.id).all()
+    const info = { slug: g.slug, title: g.title, source: g.source, folder: g.folder, downloads: !!g.downloads, cover: g.cover, draft: !g.published, version: g.synced_at, owner: admin ? g.id : undefined }
     return json(`{"gallery":${JSON.stringify(info)},"pages":${pagesJson(results)}}`)
+  }
+  if (sub === 'live' && m === 'GET') {
+    // If MEGA cannot answer, visitors keep the last known gallery.
+    try { return json(await refresh(env, g)) } catch (e) { console.warn('Folder check failed:', e.message); return json({ version: g.synced_at, more: false, error: admin ? e.message : undefined }) }
   }
   if (sub === 'cover' && m === 'GET') return coverResponse(env, g.id)
   if (sub === 'favourites') {
