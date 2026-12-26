@@ -1,0 +1,16 @@
+{
+  "name": "nadtodo-galleries",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "setup": "node scripts/setup-local.mjs",
+    "db:local": "wrangler d1 migrations apply DB --local",
+    "dev": "npm run setup && npm run db:local && wrangler dev --port 8787",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "@fontsource-variable/raleway": "^6.0.0",
+    "@fontsource/lato": "^6.0.0",
+    "wrangler": "^4.177.0"
+  }
+}
