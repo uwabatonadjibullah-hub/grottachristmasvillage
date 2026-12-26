@@ -9,8 +9,7 @@
     "test": "node --test"
   },
   "devDependencies": {
-    "@fontsource-variable/raleway": "^6.0.0",
-    "@fontsource/lato": "^6.0.0",
+    "@fontsource-variable/montserrat": "^6.0.0",
     "wrangler": "^4.177.0"
   }
 }
